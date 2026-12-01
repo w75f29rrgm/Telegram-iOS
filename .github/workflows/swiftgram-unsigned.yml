@@ -169,7 +169,17 @@ jobs:
           echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
           echo "APP_VERSION=$(python3 -c 'import json; print(json.load(open("versions.json"))["app"])')" >> "$GITHUB_ENV"
           BAZEL_BIN="$(python3 -c "import sys; sys.path.insert(0, 'build-system/Make'); from BazelLocation import locate_bazel; print(locate_bazel('.', None, None))")"
+          # Make.py resolves the --bazel path by searching PATH directories
+          # only (build-system/Make/BuildEnvironment.py: resolve_executable),
+          # so a relative path like ./build-input/bazel-... can never resolve.
+          # Use the absolute path instead.
+          case "$BAZEL_BIN" in
+            /*) ;;
+              *) BAZEL_BIN="$PWD/${BAZEL_BIN#./}" ;;
+          esac
+          chmod +x "$BAZEL_BIN"
           echo "Using Bazel: $BAZEL_BIN"
+          "$BAZEL_BIN" --version
           mkdir -p artifacts
           python3 -u build-system/Make/Make.py --bazel="$BAZEL_BIN" \
             --cacheDir="$HOME/telegram-bazel-cache" \
