@@ -197,19 +197,34 @@ jobs:
             --buildNumber="$BUILD_NUMBER" \
             --configuration=release_sim_arm64
           python3 - << 'PY'
-          import glob, plistlib, shutil, sys
+          import glob, plistlib, shutil, sys, zipfile
           from pathlib import Path
+          # The sim build produces an .ipa (bazel-bin/Telegram/Swiftgram.ipa),
+          # not a bare .app, so accept both: prefer a .app, else unzip the .ipa.
           cands = [Path('bazel-bin/Telegram/Swiftgram.app')]
           cands += [Path(p) for p in glob.glob('bazel-bin/Telegram/*.app')]
           cands += [Path(p) for p in glob.glob('bazel-out/*/bin/Telegram/*.app')]
           found = next((c for c in cands if (c / 'Info.plist').is_file()), None)
           if found is None:
-              print('No .app found. Candidates checked:', cands, file=sys.stderr)
-              raise SystemExit(1)
+              ipa_cands = [Path('bazel-bin/Telegram/Swiftgram.ipa')]
+              ipa_cands += [Path(p) for p in glob.glob('bazel-bin/Telegram/*.ipa')]
+              ipa_cands += [Path(p) for p in glob.glob('bazel-out/*/bin/Telegram/*.ipa')]
+              ipa = next((c for c in ipa_cands if c.is_file()), None)
+              if ipa is None:
+                  print('No .app or .ipa found. Checked:', cands, ipa_cands, file=sys.stderr)
+                  raise SystemExit(1)
+              print('Found simulator IPA:', ipa, flush=True)
+              with zipfile.ZipFile(ipa) as z:
+                  z.extractall(Path('simtest/_ipa'))
+              apps = [p for p in Path('simtest/_ipa/Payload').glob('*.app') if (p / 'Info.plist').is_file()]
+              if len(apps) != 1:
+                  raise ValueError(f'IPA must contain exactly one app, found {apps}')
+              found = apps[0]
           print('Found app:', found, flush=True)
           shutil.copytree(found, Path('simtest/Swiftgram.app'))
           info = plistlib.loads((Path('simtest/Swiftgram.app') / 'Info.plist').read_bytes())
           print('bundle id:', info.get('CFBundleIdentifier'), flush=True)
+          print('platforms:', info.get('CFBundleSupportedPlatforms'), flush=True)
           if info.get('CFBundleIdentifier') != 'com.yao.swiftgram':
               raise ValueError('Unexpected bundle identifier in simulator app')
           print('Simulator app ready:', Path('simtest/Swiftgram.app'), flush=True)
