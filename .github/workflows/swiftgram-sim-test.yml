@@ -57,9 +57,8 @@ jobs:
               sudo rm -rf "$app" &
             fi
           done
-          xcrun simctl shutdown all 2>/dev/null || true
-          xcrun simctl delete all 2>/dev/null || true
-          xcrun simctl runtime delete all 2>/dev/null || true
+                    # Keep simulator runtimes: the sim test below needs them.
+          # (Do NOT run `simctl runtime delete all` here.)
           sudo rm -rf ~/Library/Android /usr/local/share/dotnet ~/.dotnet ~/Library/Developer/CoreSimulator/Caches &
           wait || true
           df -h /
@@ -236,7 +235,12 @@ jobs:
           mkdir -p simtest
           xcrun simctl list runtimes > simtest/runtimes.txt 2>&1 || true
           cat simtest/runtimes.txt
-          UDID="$(xcrun simctl create "SwiftgramTest" "iPhone 16 Pro" 2>/dev/null || xcrun simctl create "SwiftgramTest" "iPhone 16" 2>/dev/null || xcrun simctl create "SwiftgramTest" "iPhone 15" 2>/dev/null)"
+          UDID="$(xcrun simctl create "SwiftgramTest" "iPhone 16 Pro" || xcrun simctl create "SwiftgramTest" "iPhone 16" || xcrun simctl create "SwiftgramTest" "iPhone 15")"
+          if [[ -z "$UDID" ]]; then
+            echo "::error::Could not create a simulator (no iOS runtime available?)"
+            cat simtest/runtimes.txt
+            exit 1
+        fi
           echo "Simulator UDID: $UDID" | tee simtest/simulator.txt
           xcrun simctl boot "$UDID" || true
           xcrun simctl bootstatus "$UDID" -b || true
