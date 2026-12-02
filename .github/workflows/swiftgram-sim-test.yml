@@ -1,0 +1,256 @@
+name: Swiftgram Sim Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: swiftgram-sim-test
+  cancel-in-progress: false
+
+jobs:
+  sim-test:
+    runs-on: xcode-27
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout source with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Select the Xcode pinned in versions.json
+        run: |
+          set -euo pipefail
+          XCODE_VERSION="$(python3 -c 'import json; print(json.load(open("versions.json"))["xcode"])')"
+          DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          if [[ ! -d "$DEVELOPER_DIR" ]]; then
+            echo "::error::Required Xcode ${XCODE_VERSION} is not installed on this runner."
+            find /Applications -maxdepth 1 -name 'Xcode*.app' -print
+            exit 1
+          fi
+          sudo xcode-select --switch "$DEVELOPER_DIR"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          df -h .
+
+      - name: Free disk space
+        run: |
+          set -uo pipefail
+          df -h /
+          KEEP="$(cd "${DEVELOPER_DIR%/Contents/Developer}" && pwd -P)"
+          [[ -n "$KEEP" && -x "$KEEP/Contents/Developer/usr/bin/xcodebuild" ]] || { echo "::error::Pinned Xcode not found"; exit 1; }
+          for app in /Applications/Xcode*.app; do
+            if [[ ! -L "$app" && "$(cd "$app" && pwd -P)" != "$KEEP" ]]; then
+              sudo rm -rf "$app" &
+            fi
+          done
+          xcrun simctl shutdown all 2>/dev/null || true
+          xcrun simctl delete all 2>/dev/null || true
+          xcrun simctl runtime delete all 2>/dev/null || true
+          sudo rm -rf ~/Library/Android /usr/local/share/dotnet ~/.dotnet ~/Library/Developer/CoreSimulator/Caches &
+          wait || true
+          df -h /
+          sysctl -n hw.memsize hw.ncpu || true
+
+      - name: Install the Metal toolchain
+        run: |
+          set -euo pipefail
+          if ! xcrun metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          for attempt in $(seq 1 60); do
+            if xcrun metal --version; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::The Metal toolchain did not become available"
+          exit 1
+
+      - name: Check build utilities
+        run: |
+          set -euo pipefail
+          if ! command -v ccache >/dev/null; then
+            brew install ccache
+          fi
+          ccache --version
+
+      - name: Restore Bazel cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/telegram-bazel-cache
+          key: bazel-master-${{ github.run_id }}
+          restore-keys: |
+            bazel-master-
+            bazel-
+
+      - name: Build simulator app
+        env:
+          BUNDLE_ID: com.yao.swiftgram
+        run: |
+          set -euo pipefail
+          python3 - << 'PY'
+          import hashlib, json, os, sys
+          from pathlib import Path
+          source = Path('.').resolve()
+          bundle_id = os.environ['BUNDLE_ID']
+          config = {
+              "bundle_id": bundle_id,
+              "api_id": "8",
+              "api_hash": "7245de8e747a0d6fbe11f7cc14fcc0bb",
+              "team_id": "C67CF9S4VU",
+              "is_internal_build": "true",
+              "is_appstore_build": "false",
+              "appstore_id": "0",
+              "app_specific_url_scheme": "tg",
+              "premium_iap_product_id": "",
+              "enable_siri": False,
+              "enable_icloud": False,
+              "sg_config": "",
+          }
+          build_input = source / 'build-input'
+          build_input.mkdir(exist_ok=True)
+          config_path = build_input / 'swiftgram-ci-configuration.json'
+          config_path.write_text(json.dumps(config), encoding='utf-8')
+          config_path.chmod(0o600)
+          print('wrote', config_path, 'bundle_id=', bundle_id, flush=True)
+          rules_path = source / 'build-system/bazel-rules/rules_apple/apple/internal/ios_rules.bzl'
+          original = rules_path.read_bytes()
+          if hashlib.sha256(original).hexdigest() != 'b6776b1c10a2c965f01259dd95ebe1b045afc5e22b3446b8ae81d44f11c3a7da':
+              raise ValueError('Unexpected rules_apple iOS rules revision')
+          text = original.decode('utf-8')
+          guard = ('    if platform_prerequisites.platform.is_device:\n'
+                   '        processor_partials.append(\n'
+                   '            partials.provisioning_profile_partial(')
+          if guard not in text:
+              raise ValueError('Pinned rules_apple profile guard changed')
+          text = text.replace(guard, guard.replace(
+              'platform.is_device:',
+              'platform.is_device and "disable_legacy_signing" not in features:'))
+          rules_path.write_text(text, encoding='utf-8')
+          (source / 'build-input/rules_apple.orig.sha256').write_text(hashlib.sha256(original).hexdigest(), encoding='utf-8')
+          rc_path = source / '.bazelrc'
+          rc_path.write_bytes(rc_path.read_bytes() + b'\n# Temporary unsigned CI settings\n'
+              b'build --action_env=PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin\n'
+              b'build --//Telegram:disableProvisioningProfiles=true\n'
+              b'build --features=disable_legacy_signing\n'
+              b'build --jobs=2\n'
+              b'build --worker_max_instances=SwiftCompile=1\n'
+              b'build --experimental_ui_max_stdouterr_bytes=-1\n'
+              b'build --@build_bazel_rules_swift//swift:copt=-no-warnings-as-errors\n')
+          print('patched rules_apple and .bazelrc', flush=True)
+          PY
+          python3 - << 'PY'
+          import json, sys
+          from pathlib import Path
+          sys.path.insert(0, 'build-system/Make')
+          from BazelLocation import locate_bazel, calculate_sha256
+          versions = json.loads(Path('versions.json').read_text())
+          bazel = Path(locate_bazel('.', None, None))
+          expected_version, expected_hash = versions['bazel'].split(':', 1)
+          if calculate_sha256(str(bazel)) != expected_hash:
+              raise ValueError('Downloaded Bazel does not match versions.json SHA256')
+          print('bazel:', bazel, flush=True)
+          PY
+          BUILD_NUMBER="$((200000 + GITHUB_RUN_NUMBER * 100 + GITHUB_RUN_ATTEMPT))"
+          echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
+          echo "APP_VERSION=$(python3 -c 'import json; print(json.load(open("versions.json"))["app"])')" >> "$GITHUB_ENV"
+          BAZEL_BIN="$(python3 -c "import sys; sys.path.insert(0, 'build-system/Make'); from BazelLocation import locate_bazel; print(locate_bazel('.', None, None))")"
+          # Make.py resolves the --bazel path by searching PATH directories
+          # only (build-system/Make/BuildEnvironment.py: resolve_executable),
+          # so a relative path like ./build-input/bazel-... can never resolve.
+          # Use the absolute path instead.
+          case "$BAZEL_BIN" in
+            /*) ;;
+            *) BAZEL_BIN="$PWD/${BAZEL_BIN#./}" ;;
+          esac
+          chmod +x "$BAZEL_BIN"
+          echo "Using Bazel: $BAZEL_BIN"
+          "$BAZEL_BIN" --version
+          mkdir -p simtest
+          python3 -u build-system/Make/Make.py --bazel="$BAZEL_BIN" \
+            --cacheDir="$HOME/telegram-bazel-cache" \
+            generateProject \
+            --configurationPath=build-input/swiftgram-ci-configuration.json \
+            --xcodeManagedCodesigning \
+            --buildNumber="$BUILD_NUMBER" \
+            --disableProvisioningProfiles
+          test -d Telegram/Swiftgram.xcodeproj || { echo "::error::Make.py did not generate Telegram/Swiftgram.xcodeproj"; exit 1; }
+          python3 -u build-system/Make/Make.py --bazel="$BAZEL_BIN" \
+            --cacheDir="$HOME/telegram-bazel-cache" \
+            build --continueOnError \
+            --configurationPath=build-input/swiftgram-ci-configuration.json \
+            --xcodeManagedCodesigning \
+            --buildNumber="$BUILD_NUMBER" \
+            --configuration=release_sim_arm64
+          python3 - << 'PY'
+          import glob, plistlib, shutil, sys
+          from pathlib import Path
+          cands = [Path('bazel-bin/Telegram/Swiftgram.app')]
+          cands += [Path(p) for p in glob.glob('bazel-bin/Telegram/*.app')]
+          cands += [Path(p) for p in glob.glob('bazel-out/*/bin/Telegram/*.app')]
+          found = next((c for c in cands if (c / 'Info.plist').is_file()), None)
+          if found is None:
+              print('No .app found. Candidates checked:', cands, file=sys.stderr)
+              raise SystemExit(1)
+          print('Found app:', found, flush=True)
+          shutil.copytree(found, Path('simtest/Swiftgram.app'))
+          info = plistlib.loads((Path('simtest/Swiftgram.app') / 'Info.plist').read_bytes())
+          print('bundle id:', info.get('CFBundleIdentifier'), flush=True)
+          if info.get('CFBundleIdentifier') != 'com.yao.swiftgram':
+              raise ValueError('Unexpected bundle identifier in simulator app')
+          print('Simulator app ready:', Path('simtest/Swiftgram.app'), flush=True)
+          PY
+
+      - name: Run in the iOS Simulator and screenshot
+        run: |
+          set -uo pipefail
+          mkdir -p simtest
+          xcrun simctl list runtimes > simtest/runtimes.txt 2>&1 || true
+          cat simtest/runtimes.txt
+          UDID="$(xcrun simctl create "SwiftgramTest" "iPhone 16 Pro" 2>/dev/null || xcrun simctl create "SwiftgramTest" "iPhone 16" 2>/dev/null || xcrun simctl create "SwiftgramTest" "iPhone 15" 2>/dev/null)"
+          echo "Simulator UDID: $UDID" | tee simtest/simulator.txt
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b || true
+          xcrun simctl install "$UDID" simtest/Swiftgram.app | tee simtest/install.txt || true
+          echo "--- launching (60s console capture) ---"
+          timeout 60 xcrun simctl launch --console "$UDID" com.yao.swiftgram > simtest/console-60s.log 2>&1 || true
+          tail -50 simtest/console-60s.log || true
+          xcrun simctl io "$UDID" screenshot simtest/launch-60s.png || true
+          echo "--- relaunch to check the app is still alive ---"
+          xcrun simctl launch "$UDID" com.yao.swiftgram > simtest/relaunch.txt 2>&1 || true
+          cat simtest/relaunch.txt
+          sleep 20
+          xcrun simctl io "$UDID" screenshot simtest/launch-80s.png || true
+          xcrun simctl spawn "$UDID" launchctl list 2>/dev/null | grep -i swiftgram | tee simtest/running.txt || echo "Swiftgram not listed in launchctl" | tee simtest/running.txt
+          ls -la simtest/
+
+      - name: Save Bazel cache
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/telegram-bazel-cache
+          key: bazel-master-${{ github.run_id }}
+
+      - name: Upload simulator test results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: swiftgram-sim-test-${{ env.BUILD_NUMBER }}
+          path: simtest/*
+          if-no-files-found: warn
+          retention-days: 3
