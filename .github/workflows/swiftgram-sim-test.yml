@@ -96,6 +96,16 @@ jobs:
             bazel-master-
             bazel-
 
+      - name: Check login test secret
+        env:
+          TG_PHONE: ${{ secrets.TG_PHONE }}
+        run: |
+          set -uo pipefail
+          if [[ -z "${TG_PHONE:-}" ]]; then
+            echo "::error::TG_PHONE secret is not set. Add your phone number (with country code, e.g. +8613800000000) as a repository secret named TG_PHONE in w75f29rrgm/Telegram-iOS, then re-run."
+            exit 1
+          fi
+          echo "TG_PHONE secret is set (value hidden)."
       - name: Build simulator app
         env:
           BUNDLE_ID: com.yao.swiftgram
@@ -246,7 +256,13 @@ jobs:
           xcrun simctl bootstatus "$UDID" -b || true
           xcrun simctl install "$UDID" simtest/Swiftgram.app | tee simtest/install.txt || true
           echo "--- launching (60s console capture) ---"
-          timeout 60 xcrun simctl launch --console "$UDID" com.yao.swiftgram > simtest/console-60s.log 2>&1 || true
+          # macOS has no `timeout` command: run the console capture in the
+          # background and stop it after 60s instead.
+          xcrun simctl launch --console "$UDID" com.yao.swiftgram > simtest/console-60s.log 2>&1 &
+          LAUNCH_PID=$!
+          sleep 60
+          kill $LAUNCH_PID 2>/dev/null || true
+          wait $LAUNCH_PID 2>/dev/null || true
           tail -50 simtest/console-60s.log || true
           xcrun simctl io "$UDID" screenshot simtest/launch-60s.png || true
           echo "--- relaunch to check the app is still alive ---"
@@ -256,6 +272,66 @@ jobs:
           xcrun simctl io "$UDID" screenshot simtest/launch-80s.png || true
           xcrun simctl spawn "$UDID" launchctl list 2>/dev/null | grep -i swiftgram | tee simtest/running.txt || echo "Swiftgram not listed in launchctl" | tee simtest/running.txt
           ls -la simtest/
+
+      - name: Test login up to code entry
+        env:
+          TG_PHONE: ${{ secrets.TG_PHONE }}
+        run: |
+          set -uo pipefail
+          export UDID="$(sed 's/^Simulator UDID: //' simtest/simulator.txt)"
+          [[ -n "$UDID" ]] || { echo "::error::No simulator UDID in simtest/simulator.txt"; exit 1; }
+          if [[ -z "${TG_PHONE:-}" ]]; then
+            echo "::error::TG_PHONE secret is not set."
+            exit 1
+          fi
+          # Drive the Simulator UI with AppleScript: tap "Start Messaging",
+          # type the phone number from the secret, submit with Return, and
+          # screenshot each stage. The number is never echoed to the log.
+          python3 - << 'PY'
+          import os, re, subprocess, sys, time
+
+          def osa(script):
+              r = subprocess.run(['osascript', '-e', script], capture_output=True, text=True)
+              return r.stdout.strip(), r.stderr.strip(), r.returncode
+
+          udid = os.environ['UDID']
+          osa('tell application "System Events" to tell process "Simulator" to set frontmost to true')
+          time.sleep(2)
+          out, err, rc = osa('tell application "System Events" to tell process "Simulator" to get {position, size} of window 1')
+          print('Simulator window:', out, err, flush=True)
+          m = re.search(r"\{\{(\d+), (\d+)\}, \{(\d+), (\d+)\}\}", out)
+          if not m:
+              print('::error::Could not measure the Simulator window', flush=True)
+              sys.exit(1)
+          wx, wy, ww, wh = map(int, m.groups())
+          # Device screen is iPhone 16 Pro, 402x874 pt; the title bar height
+          # is derived from the window aspect ratio so any scale works.
+          title = wh - ww * 874 / 402
+          scale = ww / 402
+
+          def tap(px, py):
+              x = int(wx + px * scale)
+              y = int(wy + title + py * scale)
+              print(f'tap at screen ({x}, {y}) for point ({px}, {py})', flush=True)
+              osa(f'tell application "System Events" to click at {{{x}, {y}}}')
+              time.sleep(2)
+
+          def shot(name):
+              subprocess.run(['xcrun', 'simctl', 'io', udid, 'screenshot', f'simtest/{name}'], check=False)
+
+          # 1. Tap "Start Messaging" (bottom centre of the intro screen).
+          tap(201, 810)
+          shot('login-01-tapped.png')
+          # 2. Type the phone number (the field is focused when the login screen opens).
+          osa(f'tell application "System Events" to keystroke "{os.environ["TG_PHONE"]}"')
+          time.sleep(1)
+          shot('login-02-number.png')
+          # 3. Submit with Return and wait for the code screen.
+          osa('tell application "System Events" to key code 36')
+          time.sleep(5)
+          shot('login-03-after-submit.png')
+          print('Login half-test done; check the login-*.png screenshots.', flush=True)
+          PY
 
       - name: Save Bazel cache
         if: ${{ always() }}
