@@ -295,11 +295,18 @@ jobs:
               return r.stdout.strip(), r.stderr.strip(), r.returncode
 
           udid = os.environ['UDID']
-          osa('tell application "System Events" to tell process "Simulator" to set frontmost to true')
-          time.sleep(2)
-          out, err, rc = osa('tell application "System Events" to tell process "Simulator" to get {position, size} of window 1')
-          print('Simulator window:', out, err, flush=True)
-          m = re.search(r"\{\{(\d+), (\d+)\}, \{(\d+), (\d+)\}\}", out)
+          # The device is booted headless via simctl, so Simulator.app is
+          # not running yet; open it and wait for its window to appear.
+          subprocess.run(['open', '-a', 'Simulator'], check=False)
+          m = None
+          for attempt in range(6):
+                        osa('tell application "System Events" to tell process "Simulator" to set frontmost to true')
+                        time.sleep(5)
+              out, err, rc = osa('tell application "System Events" to tell process "Simulator" to get {position, size} of window 1')
+              print(f'Simulator window attempt {attempt + 1}: out={out!r} err={err!r}', flush=True)
+              m = re.search(r"\{\{(\d+), (\d+)\}, \{(\d+), (\d+)\}\}", out)
+              if m:
+                  break
           if not m:
               print('::error::Could not measure the Simulator window', flush=True)
               sys.exit(1)
