@@ -301,7 +301,13 @@ jobs:
           # find the app by name: "Unable to find application named
           # 'Simulator'"), so open it by its full path inside the
           # selected Xcode instead, and confirm the process started.
-          devdir = subprocess.run(['xcode-select', '-p'], capture_output=True, text=True).stdout.strip()
+          # Use the workflow's pinned Xcode (DEVELOPER_DIR, exported by the
+          # "Select the Xcode" step) rather than `xcode-select -p`: in run
+          # #11 xcode-select -p pointed at Xcode 16.4 while the pinned
+          # Xcode is 27.1, so the wrong Simulator.app opened and showed
+          # no window for the booted device.
+          devdir = os.environ.get('DEVELOPER_DIR') or subprocess.run(['xcode-select', '-p'], capture_output=True, text=True).stdout.strip()
+          print(f"DEVELOPER_DIR env={os.environ.get('DEVELOPER_DIR')!r}", flush=True)
           sim_app = os.path.join(devdir, 'Applications', 'Simulator.app')
           print(f"Opening Simulator.app at {sim_app}", flush=True)
           r = subprocess.run(['open', sim_app], capture_output=True, text=True)
