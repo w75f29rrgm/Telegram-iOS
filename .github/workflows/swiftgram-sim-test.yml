@@ -297,7 +297,17 @@ jobs:
           udid = os.environ['UDID']
           # The device is booted headless via simctl, so Simulator.app is
           # not running yet; open it and wait for its window to appear.
-          subprocess.run(['open', '-a', 'Simulator'], check=False)
+                    # `open -a Simulator` fails on this runner (LaunchServices cannot
+                    # find the app by name: "Unable to find application named
+                    # 'Simulator'"), so open it by its full path inside the
+                    # selected Xcode instead, and confirm the process started.
+                    devdir = subprocess.run(['xcode-select', '-p'], capture_output=True, text=True).stdout.strip()
+                    sim_app = os.path.join(devdir, 'Applications', 'Simulator.app')
+                    print(f"Opening Simulator.app at {sim_app}", flush=True)
+                    r = subprocess.run(['open', sim_app], capture_output=True, text=True)
+                    print(f"open rc={r.returncode} out={r.stdout!r} err={r.stderr!r}", flush=True)
+                    r = subprocess.run(['pgrep', '-x', 'Simulator'], capture_output=True, text=True)
+                    print(f"Simulator pids: {r.stdout.strip()!r}", flush=True)
           m = None
           for attempt in range(6):
               osa('tell application "System Events" to tell process "Simulator" to set frontmost to true')
