@@ -1,0 +1,32 @@
+name: Swiftgram Runner Probe
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - name: Probe Xcode and Simulator.app
+        run: |
+          set -euo pipefail
+          echo "=== Xcode apps ==="
+          ls -d /Applications/Xcode*.app 2>/dev/null || echo "no Xcode*.app"
+          echo "=== Pinned Xcode 27.1 ==="
+          if [[ -d /Applications/Xcode_27.1.app/Contents/Developer ]]; then
+            echo "Xcode 27.1 dir exists"
+            sudo xcode-select --switch /Applications/Xcode_27.1.app/Contents/Developer
+            xcodebuild -version
+          else
+            echo "Xcode 27.1 NOT installed"
+          fi
+          echo "=== Simulator.app search ==="
+          find /Applications -maxdepth 6 -name 'Simulator.app' -print 2>/dev/null || true
+          echo "=== mdfind ==="
+          mdfind -name Simulator.app 2>/dev/null || true
+          echo "=== Verdict ==="
+          if [[ -d /Applications/Xcode_27.1.app/Contents/Developer ]] && [[ -n "$(find /Applications -maxdepth 6 -name 'Simulator.app' -print -quit 2>/dev/null)" ]]; then
+            echo "PROBE_OK: Xcode 27.1 and Simulator.app both present"
+          else
+            echo "::error::PROBE_FAIL: Xcode 27.1 or Simulator.app missing"
+            exit 1
+          fi
